@@ -54,6 +54,11 @@ FINAL_SELECT_ID = 9800
 TEXT_READ_ID = 9985  # the text read-out before the drafts
 CHECK_ID = 9950
 CRITIQUE_ID = 9400
+# soft and organic objects (upholstery, fabric, fur, foliage, fruit, cream): many such words in the draft critique mark the prompt
+SOFT_WORDS = re.compile(r"\b(upholster\w*|velvet\w*|fabric\w*|cushion\w*|tuft\w*|leather\w*|pillow\w*|plush\w*|fur\b|furry|fuzz\w*|fluff\w*"
+                        r"|bristle\w*|fleece|felt\b|wool\w*|knit\w*|leaf|leaves|foliage|rosette|petal\w*|succulent\w*|stem\b|soil\b"
+                        r"|berr(?:y|ies)|strawberr\w*|blueberr\w*|fruit\w*|cream\w*|frosting|mousse|cake|sponge\w*)")
+SOFT_MIN = 20
 JUDGE_DRAW = 0.7
 GATE_MATCH_W = 1.0  # weight of the pixel photo-match lift in the gate (penalty points per match unit)
 GATE_T = 0.0  # with a photo-match, the child stays if gap + GATE_MATCH_W * lift >= -GATE_T
@@ -634,6 +639,7 @@ class Pipeline:
         self.patch_ratios: list[float] = []
         self.end_reserve = 0.0
         self.gate_notes = ""
+        self.soft = False
         self.plan = StagePlan(drafts=(), steps=())
         self.salt = 0
 
@@ -687,7 +693,12 @@ class Pipeline:
             notes = {entry["label"]: entry for entry in critique["candidates"] if entry.get("label") in by}
             base = critique["base"] if critique.get("base") in by else labels[drafts.index(picked)]
         except (ValueError, TypeError, KeyError, AttributeError):
-            return picked
+            return self.drafts_kept(pool, drafts, self.plan)[0] if self.plan.draft_keep == 1 else picked
+        if not offset:
+            try:
+                self.soft = len(SOFT_WORDS.findall(reply.output_text.lower())) >= SOFT_MIN
+            except Exception:  # noqa: BLE001  the count reads the reply only; on any failure the history stays on
+                self.soft = False
         others = sorted((label for label in labels if label != base),
                         key=lambda label: -len(notes.get(label, {}).get("strengths", [])))[:self.plan.merge_others]
         notes.update(self.draft_notes_each(pool, by, [base, *others], offset))
@@ -707,9 +718,9 @@ class Pipeline:
         call = Call(CRITIQUE_ID + 10 + offset, model, self.instructions,
                     [{"type": "input_text", "text": text}, self.target, *self.closeup, *views], effort, cap)
         if self.plan.merge_stack and not offset:
-            return self.merged_stack(pool, call, picked)
+            return self.merged_stack(pool, call, by[base])
         merged = self.modules(pool, [call], ["dm" if not offset else f"dm{offset // 20 + 1}"])[0]
-        return merged if merged is not None else picked
+        return merged if merged is not None else by[base]
 
     def merged_stack(self, pool: ThreadPoolExecutor, call: Call, picked: Candidate) -> Candidate:
         """Stack2: the draft merge in two independent draws; a Sol-high critique of the two merges and one merge of them,
@@ -1106,7 +1117,10 @@ class Pipeline:
                 return fallback_module(self.image)
             self.best_so_far = survivors[0].source
             drafts = survivors
-            survivors = self.drafts_kept(pool, survivors, plan)
+            if plan.draft_keep == 1 and len(drafts) > 1:
+                survivors = [drafts[0]]  # the critique picks the merge base; the select is only run if the critique fails
+            else:
+                survivors = self.drafts_kept(pool, survivors, plan)
             survivors = [self.merged_pick(pool, drafts, survivors[0]), *survivors[1:]]
             for round_index in range(1, plan.merge_rounds):
                 merged = survivors[0]
@@ -1186,7 +1200,7 @@ class Pipeline:
             focus = step.focus[position % len(step.focus)] if step.focus else ""
             for number, (model, effort) in enumerate(step.rewrites):
                 request_id = REWRITE_BASE * (index + 1) + 10 * position + number
-                extra = (self.gate_notes if "gate" in step.info else "") + step.nudge  # notes, then the step's own line
+                extra = (self.gate_notes if "gate" in step.info else "") + step.nudge + ("" if self.soft else round_history(self.history))  # round history, off on soft prompts
                 call = self.rewrite_call(request_id, model, effort, parent, focus, extra, step.patch)
                 if step.fallback and not self.fits(call):
                     call = self.rewrite_call(request_id, *step.fallback, parent, focus, extra, step.patch)
@@ -1247,6 +1261,18 @@ def judge_shots(front: bytes) -> list[bytes]:
         image.crop((x, y, x + width // 2, y + height // 2)).save(buffer, "PNG")
         shots.append(buffer.getvalue())
     return shots
+
+
+def round_history(history: list[tuple[int, str, bool]], last: int = 4) -> str:
+    """The last rounds' own explanations and whether the judge kept them, so a rejected change is not repeated."""
+    lines = []
+    for index, notes, kept in history[-last:]:
+        text = " ".join(str(notes or "").split())[:280] or "(no explanation)"
+        lines.append(f"- round {index + 1}: {text} -> {'KEPT by the judge' if kept else 'REJECTED by the judge (the module went back to the version before it)'}")
+    if not lines:
+        return ""
+    return ("\n\nEarlier rounds, most recent last:\n" + "\n".join(lines)
+            + "\nDo not repeat a rejected change the same way; if that part still needs work, change it another way.")
 
 
 def gate_notes(asks: list[tuple[str, bool, str]], kept_child: bool) -> str:
