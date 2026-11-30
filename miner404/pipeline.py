@@ -52,6 +52,7 @@ REPAIR_OFFSET = 5000
 SELECT_ID = 9000
 FINAL_SELECT_ID = 9800
 TEXT_READ_ID = 9985  # the text read-out before the drafts
+ROUNDS_RUN = 11  # rounds executed; the planner still budgets every step of the plan
 TEXT_CHECK_ID = 9984  # a second, independent text read; only items both reads agree on are passed on
 CHECK_ID = 9950
 CRITIQUE_ID = 9400
@@ -1138,7 +1139,7 @@ class Pipeline:
                 survivors[0] = self.merged_pick(pool, [merged, *drafts], merged, 20 * round_index)
             self.best_so_far = survivors[0].source
             steps = list(routed)
-            survivors = self.run_steps(pool, survivors, routed, steps, 0, len(steps))
+            survivors = self.run_steps(pool, survivors, routed, steps, 0, min(len(steps), ROUNDS_RUN))
             winner = self.select(pool, survivors, set(), 1, FINAL_SELECT_ID)[0]
             winner = self.unstretched(pool, winner)  # no non-uniform scale on the whole object in what is shipped
             self.best_so_far = winner.source
